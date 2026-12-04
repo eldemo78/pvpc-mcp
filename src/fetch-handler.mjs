@@ -1,7 +1,12 @@
+import { createMcpHandler, McpServer as ModernMcpServer } from '@modelcontextprotocol/server';
 import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import { createServer } from './tools.mjs';
 
-export function makeHandler({ allowedOrigins = [], create = createServer } = {}) {
+const maxRequestBodySize = 16384;
+
+export function makeHandler({ allowedOrigins = [], create = createServer,
+  createModern = () => createServer({ Server: ModernMcpServer }) } = {}) {
+  const modern = createMcpHandler(createModern, { legacy: 'reject', maxRequestBodySize });
   const origins = new Set(allowedOrigins);
   return async (request) => {
     const { pathname, origin } = new URL(request.url);
@@ -16,9 +21,12 @@ export function makeHandler({ allowedOrigins = [], create = createServer } = {})
         status: 405, headers: { Allow: 'POST' },
       });
     }
+    if (request.headers.get('mcp-protocol-version') === '2026-07-28') {
+      return modern.fetch(request);
+    }
     const server = create();
     const transport = new WebStandardStreamableHTTPServerTransport({
-      enableJsonResponse: true, maxRequestBodySize: 16384,
+      enableJsonResponse: true, maxRequestBodySize,
     });
     try {
       await server.connect(transport);

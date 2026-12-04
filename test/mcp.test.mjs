@@ -6,6 +6,8 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { makeHandler } from '../src/fetch-handler.mjs';
 import { parseArchive, UnavailablePrice } from '../src/pvpc.mjs';
 import { createServer } from '../src/tools.mjs';
+import { Client as ModernClient, StreamableHTTPClientTransport as ModernTransport } from "@modelcontextprotocol/client";
+import { McpServer as ModernServer } from "@modelcontextprotocol/server";
 import { sample } from './fixtures.mjs';
 
 const today = '2026-12-04';
@@ -159,5 +161,55 @@ test('tool comparison keeps the same consumption and supports a joint plan with 
     } });
     assert.equal(noProfile.isError, true);
     assert.equal(noProfile.structuredContent.estado, 'entrada_invalida');
+  } finally { await client.close(); }
+});
+
+test('2026 discovery and all four tools over anonymous Worker HTTP', async () => {
+  const { makeWorker } = await import('../src/worker.mjs');
+  const worker = makeWorker(makeHandler({
+    createModern: () => createServer({ reader, now: fakeNow, Server: ModernServer }),
+  }));
+  const methods = [];
+  const statuses = [];
+  const env = {
+    PVPC_MCP_PUBLIC_MODE: 'true',
+    PVPC_MCP_RATE_LIMITER: { limit: async () => ({ success: true }) },
+  };
+  const client = new ModernClient({ name: 'pvpc-2026-test', version: '1' }, {
+    versionNegotiation: { mode: { pin: '2026-07-28' } },
+  });
+  await client.connect(new ModernTransport(mcp, {
+    fetch: async (url, opts) => {
+      const req = new Request(url, opts);
+      if (req.method === 'POST') {
+        methods.push((await req.clone().json()).method);
+        assert.equal(req.headers.get('mcp-protocol-version'), '2026-07-28');
+      }
+      const res = await worker.fetch(req, env);
+      if (req.method === 'POST') statuses.push(res.status);
+      return res;
+    },
+  }));
+  try {
+    assert.deepEqual((await client.listTools()).tools.map(t => t.name).sort(), [
+      'pvpc_mejor_franja', 'pvpc_plan_conjunto', 'pvpc_precios', 'pvpc_recarga_coche',
+    ]);
+    const call = async (name, args) => {
+      const result = await client.callTool({ name, arguments: args });
+      assert.equal(result.isError, undefined, JSON.stringify(result));
+      return result.structuredContent;
+    };
+    assert.equal((await call('pvpc_precios', { solo_restantes: true })).horas.length, 6);
+    assert.equal((await call('pvpc_mejor_franja', { duracion_minutos: 300 })).mejor_franja.duracion_minutos, 300);
+    assert.equal((await call('pvpc_recarga_coche', { potencia_kw: 3.7, energia_red_kwh: 14.8 })).mejor_franja.coste_energia_eur, 1.48);
+    const plan = await call('pvpc_plan_conjunto', {
+      periodo: 'hasta_manana', potencia_limite_kw: 5.5, reserva_hogar_kw: 0.5,
+      tareas: [{ tipo: 'fases', nombre: 'Lavadora', fases: [{ minutos: 60, potencia_kw: 2, pico_kw: 3 }] },
+        { tipo: 'coche', nombre: 'Coche', potencia_kw: 3.7, energia_red_kwh: 5 }],
+    });
+    assert.equal(plan.plan.tareas.length, 2);
+    assert(plan.plan.potencia_pico_tareas_kw <= 5);
+    assert.deepEqual(methods, ['server/discover', 'tools/list', ...Array(4).fill('tools/call')]);
+    assert.deepEqual(statuses, Array(6).fill(200));
   } finally { await client.close(); }
 });
