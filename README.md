@@ -9,16 +9,31 @@ credenciales y no controla enchufes, aparatos ni cargadores.
 | Herramienta | Para qué sirve |
 | --- | --- |
 | `pvpc_precios` | Horas más baratas (incluye empates), más cara, media y serie completa. `fecha: "hoy"` o `"manana"`, opcional `solo_restantes`. |
-| `pvpc_mejor_franja` | Franja continua de mínimo coste desde ahora. Para lavadora y secadora: `duracion_minutos: 300`. Sin potencia supone consumo uniforme y no da importe en euros. Se pueden indicar fases con distinta potencia. |
-| `pvpc_recarga_coche` | Franja continua para cargar, por ejemplo `energia_red_kwh: 20`, `potencia_kw: 3.7` y hora límite opcional. Para energía de batería se requiere una eficiencia explícita. |
+| `pvpc_mejor_franja` | Franja continua de mínimo coste. Acepta duración, duración con kW o kWh estimados, o fases con potencias distintas. Añade una comparación frente a empezar ahora u otra hora. |
+| `pvpc_recarga_coche` | Carga continua de mínimo coste, p. ej. `energia_red_kwh: 20`, `potencia_kw: 3.7` y hora límite opcional. Para energía de batería se requiere una eficiencia explícita. Incluye la misma comparación de coste. |
+| `pvpc_plan_conjunto` | Coordina dos tareas: por ejemplo, lavadora y secadora agrupadas como fases consecutivas, más el coche. Respeta los horarios individuales y el límite de potencia indicado, menos tu reserva para la casa. Devuelve coste, horarios y pico estimado. |
 
-Los dos planificadores aceptan `periodo` (`hoy`, `manana`, `hasta_manana`) y
-límites ISO 8601 con offset, p. ej. `2026-12-05T08:00:00+01:00`.
-Optimizan el coste de todas las fases de la franja, incluyendo partes de una
-hora; en empate eligen el inicio más temprano. Las recomendaciones muestran
-inicio y fin en hora peninsular, incluso en los días de 23 o 25 horas. Si falta
-mañana, no rellena huecos: puede mostrar una recomendación **provisional** con
-los precios ya publicados, sin afirmar que sea la mejor entre los dos días.
+### Cómo interpretar el resultado
+
+- Los planificadores aceptan `periodo` (`hoy`, `manana`, `hasta_manana`) y
+  límites ISO 8601 con offset, p. ej. `2026-12-05T08:00:00+01:00`.
+  Usa `hasta_manana` si la tarea puede cruzar medianoche. La respuesta incluye
+  la ventana evaluada, en hora de Madrid, incluidos los días de 23 o 25 horas.
+- Una tarea individual se optimiza al minuto; en empate se prioriza el inicio
+  más temprano. `comparar_desde` acepta `ahora` (por defecto) o una hora con
+  offset. Si la referencia no cabe o no tiene cobertura, se dice y no se da
+  ahorro. Si no se conoce el consumo, solo se puede comparar en €/kWh.
+- El plan conjunto busca el mínimo en una cuadrícula de 15 minutos para el
+  **inicio** (30/60 opcionales), no entre todos los segundos. Primero introduce
+  el límite total que quieras respetar y la potencia que quieres dejar libre
+  para el resto de la casa. Puedes indicar picos por fase; sin ellos se usa la
+  media. Son estimaciones: el servidor no mide cargas ni evita por sí mismo
+  que salte el limitador. Si la potencia contratada varía, usa un límite seguro
+  para toda la franja o restringe la ventana al tramo que corresponda.
+- Si faltan precios oficiales, puede devolver un resultado
+  **provisional** para lo publicado, nunca presentar ese resultado como el
+  mejor de toda la ventana. No estima precios futuros. Un error de la fuente
+  no implica que mañana no esté publicado.
 
 ### Datos y límites
 
@@ -99,6 +114,11 @@ Eliminar esa variable vuelve a exigir clave.
 
 ## Conexión en cada asistente
 
+- **[Instinct](https://instinct.com/)**: envía al agente «Usa el MCP remoto
+  de PVPC en URL, Streamable HTTP, sin autenticación. Lista sus herramientas
+  y consulta los precios de hoy» para una instancia anónima. Comprobada la
+  consulta puntual; no hay instalación permanente comprobada. Si su cuenta
+  no admite conectores remotos, la URL por sí sola no los habilita.
 - **[Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)**:
   en modo local, registra `node` como comando y la ruta absoluta de
   `src/stdio.mjs` como único argumento. La conexión remota web/móvil con
@@ -126,6 +146,16 @@ Preguntas sugeridas:
 - «¿Cuál es la hora más barata de hoy? ¿Y de lo que queda del día?».
 - «La lavadora y la secadora son cinco horas seguidas. ¿Cuándo las pongo?».
 - «Necesito 20 kWh de red a 3,7 kW y estar listo a las 8:00. ¿Cuándo empiezo?».
+
+- «Cargaré 15 kWh a 3,7 kW. ¿Qué ahorro frente a enchufar ahora?».
+- «Hasta las 8 de mañana: lavadora 1 h a 1 kW, seguida de secadora 2 h a 2 kW;
+  además coche 12 kWh a 3,7 kW. Límite 5,5 kW con 0,7 kW de reserva.
+  Dame un plan único, sin solapar cargas si superarían la potencia disponible».
+
+### Prueba de una instalación HTTPS
+En una copia anónima, `npm run test:remote -- https://TU_ENDPOINT/mcp` enumera las
+cuatro herramientas y las prueba con datos reales. Para una copia protegida,
+el script acepta `PVPC_MCP_TOKEN` desde el entorno; no pases la clave en la URL.
 
 ## Licencia
 

@@ -127,31 +127,78 @@ export function daySummary(slots) {
 const ceilMinute = (time) => Math.ceil(time / MINUTE) * MINUTE;
 const floorMinute = (time) => Math.floor(time / MINUTE) * MINUTE;
 
-function integrate(slots, start, end, power) {
-  let remaining = end - start;
-  let cost = 0;
-  for (const slot of slots) {
-    const overlap = Math.max(0, Math.min(end, slot.end) - Math.max(start, slot.start));
-    remaining -= overlap;
-    cost += overlap / HOUR * power * slot.euroKwh;
+// The advisor needs full chronological coverage, even over zero-power phases.
+export function makeWindowEvaluator(slots, phases) {
+  const starts = [];
+  let duration = 0;
+  let energy = 0;
+  for (const phase of phases) {
+    starts.push(duration);
+    duration += phase.minutes * MINUTE;
+    energy += phase.minutes * phase.kw / 60;
   }
-  return remaining === 0 ? cost : null;
+
+  // Price integrals in contiguous runs. An uncovered minute cannot get a zero price.
+  const sorted = [...slots].sort((a, b) => a.start - b.start);
+  const runs = [];
+  for (const slot of sorted) {
+    let run = runs.at(-1);
+    if (!run || run.end !== slot.start) {
+      run = { start: slot.start, end: slot.start, slices: [], cost: 0 };
+      runs.push(run);
+    }
+    run.slices.push({ ...slot, prefix: run.cost });
+    run.cost += (slot.end - slot.start) / HOUR * slot.euroKwh;
+    run.end = slot.end;
+  }
+
+  function integral(run, time) {
+    if (time === run.end) return run.cost;
+    let low = 0, high = run.slices.length - 1;
+    while (low < high) {
+      const i = (low + high) >>> 1;
+      if (time >= run.slices[i].end) low = i + 1;
+      else high = i;
+    }
+    const row = run.slices[low];
+    return row.prefix + (time - row.start) / HOUR * row.euroKwh;
+  }
+
+  function costAt(start) {
+    const run = runs.find((r) => start >= r.start && start + duration <= r.end);
+    if (!run) return null;
+    let cost = 0;
+    let prev = integral(run, start);
+    for (const [i, phase] of phases.entries()) {
+      const next = integral(run, start + starts[i] + phase.minutes * MINUTE);
+      cost += (next - prev) * phase.kw;
+      prev = next;
+    }
+    return cost;
+  }
+  return { duration, energy, offsets: [...starts, duration], costAt };
 }
 
-// For each load phase, cost is piecewise linear in start time. A minimum lies at a
-// phase boundary crossing an official hour, or at the search limits.
-export function optimizeWindow(slots, earliest, deadline, phases, knownPower = true) {
-  const durations = phases.map((phase) => phase.minutes * MINUTE);
-  const total = durations.reduce((sum, value) => sum + value, 0);
+export function describeWindow(start, cost, { duration, energy }, knownPower = true) {
+  return {
+    inicio: localTime(start), fin: localTime(start + duration),
+    duracion_minutos: duration / MINUTE,
+    media_ponderada_eur_kwh: energy ? round(cost / energy) : null,
+    ...(knownPower ? { energia_kwh: round(energy), coste_energia_eur: round(cost) } : {
+      nota_consumo: 'Franja calculada suponiendo consumo uniforme. Sin potencia ni perfil horario no se puede estimar el coste.',
+    }),
+  };
+}
+
+// A minimum lies at a phase boundary crossing an official hour, or at the search limits.
+export function optimizeWindow(slots, earliest, deadline, phases, knownPower = true, evaluation = makeWindowEvaluator(slots, phases)) {
   const first = ceilMinute(earliest);
-  const last = floorMinute(deadline - total);
+  const last = floorMinute(deadline - evaluation.duration);
   if (first > last) return null;
-  const phaseOffsets = [0];
-  for (const duration of durations) phaseOffsets.push(phaseOffsets.at(-1) + duration);
   const candidates = new Set([first, last]);
   for (const { start, end } of slots) {
     for (const boundary of [start, end]) {
-      for (const offset of phaseOffsets) {
+      for (const offset of evaluation.offsets) {
         const candidate = boundary - offset;
         if (candidate >= first && candidate <= last) candidates.add(candidate);
       }
@@ -160,29 +207,39 @@ export function optimizeWindow(slots, earliest, deadline, phases, knownPower = t
 
   let best = null;
   for (const start of candidates) {
-    let cost = 0;
-    let valid = true;
-    for (const [i, phase] of phases.entries()) {
-      // Validate entire time coverage, even if a phase consumes no energy.
-      const costForPhase = integrate(slots, start + phaseOffsets[i], start + phaseOffsets[i + 1], phase.kw);
-      if (costForPhase === null) {
-        valid = false;
-        break;
-      }
-      cost += costForPhase;
-    }
-    if (valid && (!best || cost < best.cost - 1e-10 || (Math.abs(cost - best.cost) <= 1e-10 && start < best.start))) {
+    const cost = evaluation.costAt(start);
+    if (cost !== null && (!best || cost < best.cost - 1e-10 || (Math.abs(cost - best.cost) <= 1e-10 && start < best.start))) {
       best = { start, cost };
     }
   }
-  if (!best) return null;
-  const energy = phases.reduce((sum, phase) => sum + phase.minutes * phase.kw / 60, 0);
+  return best ? describeWindow(best.start, best.cost, evaluation, knownPower) : null;
+}
+
+export function compareWindow(evaluation, reference, earliest, deadline, best, knownPower) {
+  const start = ceilMinute(reference);
+  const etiqueta = localTime(start);
+  if (start < earliest || start + evaluation.duration > deadline) {
+    return { estado: 'fuera_de_la_ventana', inicio_solicitado: etiqueta };
+  }
+  const cost = evaluation.costAt(start);
+  if (cost === null) return { estado: 'sin_datos_suficientes', inicio_solicitado: etiqueta };
+  const equivalente = describeWindow(start, cost, evaluation, knownPower);
+  const delta = (a, b) => round(Math.max(0, a - b));
   return {
-    inicio: localTime(best.start), fin: localTime(best.start + total),
-    duracion_minutos: total / MINUTE,
-    media_ponderada_eur_kwh: energy ? round(best.cost / energy) : null,
-    ...(knownPower ? { energia_kwh: round(energy), coste_energia_eur: round(best.cost) } : {
-      nota_consumo: 'Franja calculada suponiendo consumo uniforme. Sin potencia ni perfil horario no se puede estimar el coste.',
-    }),
+    estado: best ? 'ok' : 'sin_franja_optima',
+    franja: equivalente,
+    ...(best && equivalente.media_ponderada_eur_kwh !== null
+      ? { diferencia_eur_kwh: delta(equivalente.media_ponderada_eur_kwh, best.media_ponderada_eur_kwh) } : {}),
+    ...(best && knownPower ? { ahorro_energia_eur: delta(equivalente.coste_energia_eur, best.coste_energia_eur) } : {}),
   };
+}
+
+// Reserve the stated input power throughout the final, partly used minute.
+export function evProfile(kwh, kw) {
+  const full = Math.floor(kwh * 60 / kw + 1e-9);
+  const remaining = kwh - full * kw / 60;
+  const phases = full ? [{ minutes: full, kw }] : [];
+  if (remaining > 1e-10) phases.push({ minutes: 1, kw: 60 * remaining, peakKw: kw });
+  if (!phases.length) phases.push({ minutes: 1, kw: 60 * kwh, peakKw: kw });
+  return phases;
 }

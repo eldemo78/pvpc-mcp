@@ -1,21 +1,37 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
-  dateAdd, daySummary, DISCLAIMER, localDate, madridMidnight, makeArchiveReader,
-  optimizeWindow, SOURCE, SOURCE_HOME, ZONE,
+  compareWindow, dateAdd, daySummary, DISCLAIMER, evProfile, localDate, localTime, madridMidnight, makeArchiveReader,
+  makeWindowEvaluator, optimizeWindow, SOURCE, SOURCE_HOME, ZONE,
 } from './pvpc.mjs';
+import { optimizePair } from './joint.mjs';
 
 const readArchive = makeArchiveReader();
 const dateIso = /^\d{4}-\d{2}-\d{2}$/;
 const momentIso = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::00)?(?:Z|[+-]\d{2}:\d{2})$/;
 const energy = z.number().positive().max(250).describe('Energía, kWh');
 const power = z.number().positive().max(30).describe('Potencia media absorbida de red, kW');
+const comparison = z.union([z.literal('ahora'), z.string().regex(momentIso)]).optional()
+  .describe('Inicio de referencia para decir cuánto ahorras; por defecto ahora. Usa ISO 8601 con offset para una hora concreta.');
 const minutes = z.number().int().positive().max(1440).describe('Duración en minutos reales');
 const limits = {
   periodo: z.enum(['hoy', 'manana', 'hasta_manana']).optional().describe('Días que pueden contener toda o parte de la franja. Por defecto hoy para aparatos y hasta mañana para el coche.'),
   desde: z.string().regex(momentIso).optional().describe('Límite inicial ISO 8601 con offset, en minutos. No iniciar en el pasado.'),
   hasta: z.string().regex(momentIso).optional().describe('Límite de finalización ISO 8601 con offset, en minutos.'),
 };
+const phaseSchema = z.object({
+  minutos: minutes,
+  potencia_kw: z.number().min(0).max(30).describe('Consumo medio de esa fase, en kW; cero para una pausa.'),
+  pico_kw: power.optional().describe('Pico estimado de la fase para el límite de potencia; no puede ser inferior al consumo medio.'),
+});
+const phaseList = z.array(phaseSchema).min(1).max(8);
+const inputBounds = {
+  desde: limits.desde, hasta: limits.hasta,
+};
+const taskProfile = z.discriminatedUnion('tipo', [
+  z.object({ tipo: z.literal('fases'), fases: phaseList, nombre: z.string().trim().min(1).max(48), ...inputBounds }),
+  z.object({ tipo: z.literal('coche'), energia_red_kwh: energy, potencia_kw: power, nombre: z.string().trim().min(1).max(48), ...inputBounds }),
+]);
 const context = {
   zona: ZONE, territorio: 'Península, Baleares y Canarias (PCB; horas peninsulares)',
   fuente: 'Red Eléctrica de España — www.esios.ree.es', enlace_fuente: SOURCE_HOME,
@@ -69,19 +85,39 @@ function horizon(args, now) {
     madridMidnight(day) < deadline && madridMidnight(dateAdd(day, 1)) > earliest) };
 }
 
-async function choose(args, phases, known, reader, now) {
+function validatePhases(phases) {
+  const duration = phases.reduce((sum, p) => sum + p.minutes, 0);
+  if (!Number.isFinite(duration) || duration > 1440) throw new Error('Cada tarea puede durar como máximo 24 horas.');
+  if (!phases.some((p) => p.kw > 0) || phases.some((p) => p.peakKw !== undefined && p.peakKw < p.kw)) {
+    throw new Error('El perfil debe consumir energía y cada pico debe ser mayor o igual que su potencia media.');
+  }
+  return phases;
+}
+
+function readPhases(input) {
+  return validatePhases(input.map((p) => ({ minutes: p.minutos, kw: p.potencia_kw, peakKw: p.pico_kw })));
+}
+
+const missingNotice = 'No se han comparado los días sin precios oficiales completos. REE indica las 20:20, hora peninsular, como hora habitual del dato del día siguiente.';
+const publicHorizon = (start, end) => ({ desde: localTime(Math.ceil(start / 60000) * 60000), hasta: localTime(end) });
+
+async function choose(args, phases, known, reader, now, assumption) {
+  validatePhases(phases);
   const { earliest, deadline, dates } = horizon(args, now);
   if (deadline <= earliest) return response({ estado: 'ventana_invalida', mensaje: 'La hora límite debe ser posterior al inicio, dentro de los días solicitados.' }, true);
+  const ref = !args.comparar_desde || args.comparar_desde === 'ahora' ? now : readBound(args.comparar_desde);
   const { slots, faltan, dias_consultados } = await availability(reader, dates);
-  const best = optimizeWindow(slots, earliest, deadline, phases, known);
+  const evaluator = makeWindowEvaluator(slots, phases);
+  const best = optimizeWindow(slots, earliest, deadline, phases, known, evaluator);
+  const referencia = compareWindow(evaluator, ref, earliest, deadline, best, known);
   return response({
     estado: best ? (faltan.length ? 'provisional_solo_datos_publicados' : 'ok') :
       (faltan.length ? 'sin_datos_suficientes' : 'no_cabe_en_el_periodo'),
-    mejor_franja: best,
+    mejor_franja: best, comparacion: referencia,
+    ventana_evaluada: publicHorizon(earliest, deadline),
     dias_consultados, faltan,
-    ...(faltan.length ? {
-      mensaje: 'No se han comparado los días sin precios oficiales completos. REE indica las 20:20, hora peninsular, como hora habitual del dato del día siguiente.',
-    } : {}),
+    ...(assumption ? { supuesto_consumo: assumption } : {}),
+    ...(faltan.length ? { mensaje: missingNotice } : {}),
   });
 }
 
@@ -96,8 +132,8 @@ function safely(handler) {
 }
 
 export function createServer({ reader = readArchive, now = Date.now } = {}) {
-  const server = new McpServer({ name: 'pvpc-mcp', version: '0.1.0' }, {
-    instructions: 'Usa precios oficiales, cita Red Eléctrica de España y www.esios.ree.es. No adivines precios no publicados ni confundas el término de energía con toda la factura. Las horas son de Madrid. No controla dispositivos. Para el coche, pregunta kWh de red y potencia, o usa kWh de batería con rendimiento explícito.',
+  const server = new McpServer({ name: 'pvpc-mcp', version: '0.2.0' }, {
+    instructions: 'Usa precios oficiales, cita Red Eléctrica de España y www.esios.ree.es. No adivines precios no publicados ni confundas el término de energía con toda la factura. Las horas son de Madrid. No controla dispositivos. Para el coche, pregunta kWh de red y potencia, o usa kWh de batería con rendimiento explícito. Para coordinar cargas usa pvpc_plan_conjunto y no inventes la potencia disponible ni el consumo de fondo. Trata la diferencia como estimada y provisional si faltan precios.',
   });
 
   server.registerTool('pvpc_precios', {
@@ -123,39 +159,75 @@ export function createServer({ reader = readArchive, now = Date.now } = {}) {
 
   server.registerTool('pvpc_mejor_franja', {
     title: 'Buscar la franja consecutiva más barata',
-    description: 'Busca una franja continua de inicio futuro (p. ej. 300 minutos de lavadora y secadora). Da coste solo si se indica potencia o un perfil de fases. Si indicas fases, no indiques duración ni potencia global.',
+    description: 'Busca una franja continua de inicio futuro (p. ej. 300 minutos de lavadora y secadora). Compara con empezar ahora o la hora indicada. Da coste si se indica energía, potencia o un perfil de fases. No combines las formas de describir el consumo.',
     inputSchema: {
-      ...limits, duracion_minutos: minutes.optional(), potencia_kw: power.optional(),
-      fases: z.array(z.object({ minutos: minutes, potencia_kw: power })).min(1).max(8).optional()
-        .describe('Fases consecutivas en orden de encendido, con minutos y potencia media de cada una.'),
+      ...limits, comparar_desde: comparison, duracion_minutos: minutes.optional(),
+      potencia_kw: power.optional(), energia_kwh: energy.optional().describe('Consumo total estimado en la duración dada; se reparte de forma uniforme.'),
+      fases: phaseList.optional().describe('Fases consecutivas, con minutos y potencia media de cada una.'),
     },
     annotations: readonly,
-  }, safely(async ({ periodo = 'hoy', desde, hasta, duracion_minutos, potencia_kw, fases }) => {
-    if (fases && (duracion_minutos || potencia_kw) || !fases && !duracion_minutos) {
-      return response({ estado: 'entrada_invalida', mensaje: 'Indica la duración total o bien las fases consecutivas, no ambas.' }, true);
+  }, safely(async ({ periodo = 'hoy', desde, hasta, comparar_desde, duracion_minutos, potencia_kw, energia_kwh, fases }) => {
+    if (fases ? Boolean(duracion_minutos || potencia_kw || energia_kwh) : !duracion_minutos || Boolean(potencia_kw && energia_kwh)) {
+      return response({ estado: 'entrada_invalida', mensaje: 'Indica fases o duración total. Con duración, indica potencia o energía total, pero no ambas.' }, true);
     }
-    const phases = fases?.map((phase) => ({ minutes: phase.minutos, kw: phase.potencia_kw })) ??
-      [{ minutes: duracion_minutos, kw: potencia_kw ?? 1 }];
-    return choose({ periodo, desde, hasta }, phases, Boolean(fases || potencia_kw), reader, now());
+    const phases = fases ? readPhases(fases) : [{
+      minutes: duracion_minutos, kw: potencia_kw ?? (energia_kwh ? 60 * energia_kwh / duracion_minutos : 1),
+    }];
+    return choose({ periodo, desde, hasta, comparar_desde }, phases, Boolean(fases || potencia_kw || energia_kwh), reader, now(),
+      energia_kwh ? 'Energía total repartida uniformemente durante toda la duración.' : undefined);
   }));
 
   server.registerTool('pvpc_recarga_coche', {
     title: 'Encontrar la hora más barata para recargar',
-    description: 'Recomienda una carga continua, no envía órdenes al cargador. Usa potencia kW de red y energía kWh de red, o energía de batería con un rendimiento explícito. Para “antes de las 8” pasa el límite con offset.',
+    description: 'Recomienda una carga continua, no envía órdenes al cargador. Compara con empezar ahora o la hora indicada. Usa potencia kW de red y energía kWh de red, o energía de batería con un rendimiento explícito. Para “antes de las 8” pasa el límite con offset.',
     inputSchema: {
-      ...limits, potencia_kw: power, energia_red_kwh: energy.optional(),
+      ...limits, comparar_desde: comparison, potencia_kw: power, energia_red_kwh: energy.optional(),
       energia_bateria_kwh: energy.optional(),
       eficiencia: z.number().min(0.5).max(1).optional().describe('Batería / red, solo si se aporta energía de batería. Ejemplo: 0.9 si el usuario acepta ese supuesto.'),
     },
     annotations: readonly,
-  }, safely(async ({ periodo = 'hasta_manana', desde, hasta, potencia_kw, energia_red_kwh, energia_bateria_kwh, eficiencia }) => {
+  }, safely(async ({ periodo = 'hasta_manana', desde, hasta, comparar_desde, potencia_kw, energia_red_kwh, energia_bateria_kwh, eficiencia }) => {
     const hasNetworkEnergy = energia_red_kwh !== undefined;
     if (hasNetworkEnergy ? energia_bateria_kwh !== undefined || eficiencia !== undefined : !energia_bateria_kwh || !eficiencia) {
       return response({ estado: 'entrada_invalida', mensaje: 'Indica kWh de red, o kWh de batería y eficiencia. No mezcles ambos.' }, true);
     }
     const kwh = energia_red_kwh ?? energia_bateria_kwh / eficiencia;
-    const duration = Math.ceil(60 * kwh / potencia_kw);
-    return choose({ periodo, desde, hasta }, [{ minutes: duration, kw: 60 * kwh / duration }], true, reader, now());
+    return choose({ periodo, desde, hasta, comparar_desde }, evProfile(kwh, potencia_kw), true, reader, now(),
+      'Potencia de red constante; redondeo del final al minuto. No se modelan las reducciones de potencia del coche.');
+  }));
+
+  server.registerTool('pvpc_plan_conjunto', {
+    title: 'Coordinar dos cargas eléctricas sin superar un límite',
+    description: 'Planifica dos tareas continuas a la vez (p. ej., lavadora y secadora consecutivas como un perfil y coche como otra tarea). Busca el mínimo de coste en la cuadrícula indicada, de 15 minutos por defecto. Necesita límite de potencia y perfiles. Solo asesora: no mide el consumo real ni enciende nada.',
+    inputSchema: {
+      ...limits,
+      paso_inicio_minutos: z.union([z.literal(15), z.literal(30), z.literal(60)]).optional(),
+      potencia_limite_kw: power.describe('Límite total que quieres respetar en toda la franja. Si cambia por periodo, usa un mínimo seguro o acota la franja.'),
+      reserva_hogar_kw: z.number().min(0).max(30).describe('Potencia que se deja libre para otros consumos. Usa cero solo si ese supuesto es explícito.'),
+      tareas: z.tuple([taskProfile, taskProfile]).describe('Dos grupos. Cada tarea puede tener su propio límite de inicio y fin.'),
+    }, annotations: readonly,
+  }, safely(async ({ periodo = 'hasta_manana', desde, hasta, paso_inicio_minutos = 15, potencia_limite_kw, reserva_hogar_kw, tareas }) => {
+    const { earliest, deadline, dates } = horizon({ periodo, desde, hasta }, now());
+    if (deadline <= earliest || reserva_hogar_kw >= potencia_limite_kw || tareas[0].nombre === tareas[1].nombre) {
+      return response({ estado: 'entrada_invalida', mensaje: 'La ventana y potencia disponible deben ser positivas; pon un nombre distinto a cada tarea.' }, true);
+    }
+    const tasks = tareas.map((t) => ({
+      name: t.nombre, phases: t.tipo === 'coche' ? validatePhases(evProfile(t.energia_red_kwh, t.potencia_kw)) : readPhases(t.fases),
+      earliest: t.desde ? readBound(t.desde) : undefined, deadline: t.hasta ? readBound(t.hasta) : undefined,
+    }));
+    if (tasks.some((t) => (t.deadline ?? deadline) <= (t.earliest ?? earliest))) {
+      return response({ estado: 'entrada_invalida', mensaje: 'Una de las tareas tiene una hora límite anterior o igual a su inicio.' }, true);
+    }
+    const { slots, faltan, dias_consultados } = await availability(reader, dates);
+    const result = optimizePair(slots, { earliest, deadline, step: paso_inicio_minutos, tasks,
+      availableKw: Number((potencia_limite_kw - reserva_hogar_kw).toFixed(7)) });
+    const estado = faltan.length && result.estado !== 'potencia_insuficiente'
+      ? (result.plan ? 'provisional_solo_datos_publicados' : 'sin_datos_suficientes') : result.estado;
+    return response({ ...result, estado, paso_inicio_minutos, dias_consultados, faltan,
+      ventana_evaluada: publicHorizon(earliest, deadline), reserva_hogar_kw, potencia_limite_kw,
+      aviso_potencia: 'Usa potencias estimadas, no mide el hogar. Si no se indican picos, cada fase usa su potencia media. No sustituye una protección eléctrica ni garantiza que no salte el limitador.',
+      ...(faltan.length ? { mensaje: missingNotice } : {}),
+    });
   }));
 
   return server;
