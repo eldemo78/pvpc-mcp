@@ -82,6 +82,13 @@ verifica que `/health` devuelve 401 sin clave y 200 con ella. Guarda la clave
 solo en tu entorno o cliente local. Este método no implementa OAuth ni pretende
 ser compatible con conectores web que no permitan enviar tu clave.
 
+Para invitar a otra persona al mismo Worker, configura un segundo secreto
+`PVPC_MCP_GUEST_TOKEN` con otro valor de 64 caracteres hexadecimales. Puede
+consultar las mismas herramientas de solo lectura y comparte la cuota del
+Worker. Borrar ese secreto en producción revoca ese acceso sin rotar el tuyo.
+Envía el valor en privado por un gestor de contraseñas, no en la URL o el chat
+del agente. El Worker seguirá cerrado si falta el secreto principal.
+
 ## Conexión en cada asistente
 
 - **[Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)**:

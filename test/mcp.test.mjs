@@ -96,3 +96,21 @@ test('private Worker fails closed, rejects wrong keys and supports an authentica
     await client.close();
   }
 });
+
+test('guest access can be enabled and revoked independently of the owner key', async () => {
+  const { makeWorker } = await import('../src/worker.mjs');
+  const worker = makeWorker(handler);
+  const owner = 'ab'.repeat(32);
+  const guest = 'cd'.repeat(32);
+  const healthWith = (token) => new Request('https://pvpc.example/health', {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  const primary = { PVPC_MCP_TOKEN: owner };
+  const shared = { ...primary, PVPC_MCP_GUEST_TOKEN: guest };
+  assert.equal((await worker.fetch(healthWith(guest), primary)).status, 401);
+  assert.equal((await worker.fetch(healthWith(guest), shared)).status, 200);
+  assert.equal((await worker.fetch(healthWith(owner), shared)).status, 200);
+  assert.equal((await worker.fetch(healthWith(guest), { ...primary, PVPC_MCP_GUEST_TOKEN: 'invalid' })).status, 401);
+  assert.equal((await worker.fetch(healthWith(guest), { PVPC_MCP_GUEST_TOKEN: guest })).status, 503);
+  assert.equal((await worker.fetch(healthWith(owner), primary)).status, 200);
+});

@@ -11,7 +11,11 @@ export function makeWorker(handle = makeHandler()) {
       }
 
       const supplied = /^Bearer ([a-f0-9]{64})$/i.exec(request.headers.get('authorization') ?? '')?.[1];
-      if (!supplied || !timingSafeEqual(Buffer.from(supplied), Buffer.from(secret))) {
+      const guest = env?.PVPC_MCP_GUEST_TOKEN;
+      const guestConfigured = typeof guest === 'string' && /^[a-f0-9]{64}$/.test(guest);
+      const ownerMatches = !!supplied && timingSafeEqual(Buffer.from(supplied), Buffer.from(secret));
+      const guestMatches = !!supplied && guestConfigured && timingSafeEqual(Buffer.from(supplied), Buffer.from(guest));
+      if (!ownerMatches && !guestMatches) {
         return new Response('Se requiere una clave de acceso', {
           status: 401,
           headers: { 'WWW-Authenticate': 'Bearer realm="pvpc-mcp"', 'Cache-Control': 'no-store' },
