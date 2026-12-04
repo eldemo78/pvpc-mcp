@@ -131,8 +131,8 @@ function safely(handler) {
   };
 }
 
-export function createServer({ reader = readArchive, now = Date.now } = {}) {
-  const server = new McpServer({ name: 'pvpc-mcp', version: '0.2.0' }, {
+export function createServer({ reader = readArchive, now = Date.now, Server = McpServer } = {}) {
+  const server = new Server({ name: 'pvpc-mcp', version: '0.2.0' }, {
     instructions: 'Usa precios oficiales, cita Red Eléctrica de España y www.esios.ree.es. No adivines precios no publicados ni confundas el término de energía con toda la factura. Las horas son de Madrid. No controla dispositivos. Para el coche, pregunta kWh de red y potencia, o usa kWh de batería con rendimiento explícito. Para coordinar cargas usa pvpc_plan_conjunto y no inventes la potencia disponible ni el consumo de fondo. Trata la diferencia como estimada y provisional si faltan precios.',
   });
 
