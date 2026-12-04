@@ -4,6 +4,19 @@ import { makeHandler } from './fetch-handler.mjs';
 export function makeWorker(handle = makeHandler()) {
   return {
     async fetch(request, env) {
+      if (env?.PVPC_MCP_PUBLIC_MODE === 'true') {
+        // Opt-in anonymous access always requires the Cloudflare limiter.
+        const limiter = env.PVPC_MCP_RATE_LIMITER;
+        if (typeof limiter?.limit !== 'function') {
+          return new Response('Límite de peticiones no configurado', { status: 503 });
+        }
+        const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
+        const { success } = await limiter.limit({ key: ip });
+        if (!success) {
+          return new Response('Demasiadas peticiones', { status: 429, headers: { 'Retry-After': '60' } });
+        }
+        return handle(request);
+      }
       // Fail closed on the first deploy, before the secret has been set.
       const secret = env?.PVPC_MCP_TOKEN;
       if (typeof secret !== 'string' || !/^[a-f0-9]{64}$/.test(secret)) {

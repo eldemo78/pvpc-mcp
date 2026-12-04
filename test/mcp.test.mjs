@@ -114,3 +114,16 @@ test('guest access can be enabled and revoked independently of the owner key', a
   assert.equal((await worker.fetch(healthWith(guest), { PVPC_MCP_GUEST_TOKEN: guest })).status, 503);
   assert.equal((await worker.fetch(healthWith(owner), primary)).status, 200);
 });
+
+test('public access is opt-in and refuses requests when rate limiting is absent or exhausted', async () => {
+  const { makeWorker } = await import('../src/worker.mjs');
+  const worker = makeWorker(handler);
+  const health = new Request('https://pvpc.example/health');
+  const enabled = { PVPC_MCP_PUBLIC_MODE: 'true' };
+  assert.equal((await worker.fetch(health, enabled)).status, 503);
+  assert.equal((await worker.fetch(health, { ...enabled, PVPC_MCP_RATE_LIMITER: { limit: async () => ({ success: false }) } })).status, 429);
+  const liveLimit = { limit: async ({ key }) => ({ success: key === '192.0.2.1' }) };
+  const addressed = new Request('https://pvpc.example/health', { headers: { 'CF-Connecting-IP': '192.0.2.1' } });
+  assert.equal((await worker.fetch(addressed, { ...enabled, PVPC_MCP_RATE_LIMITER: liveLimit })).status, 200);
+  assert.equal((await worker.fetch(addressed, { PVPC_MCP_PUBLIC_MODE: 'false', PVPC_MCP_TOKEN: 'ab'.repeat(32), PVPC_MCP_RATE_LIMITER: liveLimit })).status, 401);
+});

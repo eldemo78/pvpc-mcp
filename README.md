@@ -89,6 +89,14 @@ Worker. Borrar ese secreto en producción revoca ese acceso sin rotar el tuyo.
 Envía el valor en privado por un gestor de contraseñas, no en la URL o el chat
 del agente. El Worker seguirá cerrado si falta el secreto principal.
 
+### Acceso anónimo opcional
+Si quieres que cualquiera que reciba la URL pueda consultar el PVPC, crea la
+variable de ejecución de texto `PVPC_MCP_PUBLIC_MODE=true` en producción.
+No publiques credenciales ni datos domésticos. En ese modo el Worker limita
+las peticiones por IP y ubicación de Cloudflare; la cuota diaria de la cuenta
+sigue aplicándose. Si el limitador no está disponible, falla cerrado.
+Eliminar esa variable vuelve a exigir clave.
+
 ## Conexión en cada asistente
 
 - **[Claude Desktop](https://modelcontextprotocol.io/docs/develop/connect-local-servers)**:
