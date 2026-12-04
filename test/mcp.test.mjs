@@ -25,7 +25,7 @@ test('real MCP client discoveries and three tool calls over stateless HTTP', asy
   await client.connect(transport);
   try {
     const { tools } = await client.listTools();
-    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['pvpc_mejor_franja', 'pvpc_precios', 'pvpc_recarga_coche']);
+    assert.deepEqual(tools.map((tool) => tool.name).sort(), ['pvpc_mejor_franja', 'pvpc_plan_conjunto', 'pvpc_precios', 'pvpc_recarga_coche']);
     assert(tools.every(({ annotations }) => annotations.readOnlyHint));
 
     const prices = await client.callTool({ name: 'pvpc_precios', arguments: { solo_restantes: true } });
@@ -65,7 +65,7 @@ test('MCP stdio client lists the same tools', async () => {
   });
   await client.connect(transport);
   try {
-    assert.equal((await client.listTools()).tools.length, 3);
+    assert.equal((await client.listTools()).tools.length, 4);
   } finally {
     await client.close();
   }
@@ -91,7 +91,7 @@ test('private Worker fails closed, rejects wrong keys and supports an authentica
     fetch: (url, options) => worker.fetch(new Request(url, options), env),
   }));
   try {
-    assert.equal((await client.listTools()).tools.length, 3);
+    assert.equal((await client.listTools()).tools.length, 4);
   } finally {
     await client.close();
   }
@@ -126,4 +126,38 @@ test('public access is opt-in and refuses requests when rate limiting is absent 
   const addressed = new Request('https://pvpc.example/health', { headers: { 'CF-Connecting-IP': '192.0.2.1' } });
   assert.equal((await worker.fetch(addressed, { ...enabled, PVPC_MCP_RATE_LIMITER: liveLimit })).status, 200);
   assert.equal((await worker.fetch(addressed, { PVPC_MCP_PUBLIC_MODE: 'false', PVPC_MCP_TOKEN: 'ab'.repeat(32), PVPC_MCP_RATE_LIMITER: liveLimit })).status, 401);
+});
+
+test('tool comparison keeps the same consumption and supports a joint plan with matching bounds', async () => {
+  const client = new Client({ name: 'planner-test', version: '1' });
+  await client.connect(new StreamableHTTPClientTransport(mcp, {
+    fetch: (url, options) => handler(new Request(url, options)),
+  }));
+  try {
+    const compare = (await client.callTool({ name: 'pvpc_mejor_franja', arguments: {
+      duracion_minutos: 120, energia_kwh: 3, comparar_desde: today + 'T20:00+01:00',
+    }})).structuredContent;
+    assert.equal(compare.comparacion.estado, 'ok');
+    assert.equal(compare.comparacion.franja.energia_kwh, 3);
+    assert.equal(compare.mejor_franja.energia_kwh, 3);
+    assert(compare.comparacion.ahorro_energia_eur >= 0);
+    const external = (await client.callTool({ name: 'pvpc_mejor_franja', arguments: {
+      duracion_minutos: 120, comparar_desde: today + 'T23:00+01:00',
+    }})).structuredContent;
+    assert.equal(external.comparacion.estado, 'fuera_de_la_ventana');
+    assert.equal(external.mejor_franja.coste_energia_eur, undefined);
+    const planned = (await client.callTool({ name: 'pvpc_plan_conjunto', arguments: {
+      periodo: 'hasta_manana', potencia_limite_kw: 5.5, reserva_hogar_kw: 0.5,
+      tareas: [{ tipo: 'fases', nombre: 'Lavadora y secadora', fases: [{ minutos: 60, potencia_kw: 2, pico_kw: 3 }] },
+        { tipo: 'coche', nombre: 'Coche', potencia_kw: 3.7, energia_red_kwh: 5 }],
+    }})).structuredContent;
+    assert.equal(planned.estado, 'provisional_solo_datos_publicados');
+    assert(planned.plan.potencia_pico_tareas_kw <= 5);
+    assert.equal(planned.plan.tareas.length, 2);
+    const noProfile = await client.callTool({ name: 'pvpc_mejor_franja', arguments: {
+      fases: [{ minutos: 45, potencia_kw: 0 }],
+    } });
+    assert.equal(noProfile.isError, true);
+    assert.equal(noProfile.structuredContent.estado, 'entrada_invalida');
+  } finally { await client.close(); }
 });
