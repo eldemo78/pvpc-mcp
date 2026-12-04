@@ -82,3 +82,18 @@ test('joint optimizer matches an independent minute-level oracle with varied win
     else assert(Math.abs(actual.plan.coste_energia_eur - reference) < 1e-7, `case ${k}`);
   }
 });
+
+test('joint ties choose the earliest feasible starts, even across a 25-hour day', () => {
+  const beginning = Date.UTC(2026, 9, 24, 22);
+  const slots = Array.from({ length: 49 }, (_, i) => ({
+    start: beginning + i * HOUR, end: beginning + (i + 1) * HOUR, euroKwh: 0.21,
+  }));
+  const tasks = [
+    { name: 'A', phases: Array.from({ length: 8 }, (_, i) => ({ minutes: 20 + i, kw: 2 + i % 2, peakKw: 3.1 })) },
+    { name: 'B', phases: Array.from({ length: 8 }, (_, i) => ({ minutes: 30 - i, kw: 2.1, peakKw: 3.1 })) },
+  ];
+  const out = optimizePair(slots, { earliest: beginning, deadline: beginning + 49 * HOUR, step: 15, tasks, availableKw: 5.5 });
+  assert.equal(out.plan.tareas[0].inicio, '2026-10-25T00:00:00+02:00');
+  assert.equal(out.plan.tareas[1].inicio, '2026-10-25T02:15:00+01:00');
+  assert.equal(out.plan.potencia_pico_tareas_kw, 3.1);
+});

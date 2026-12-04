@@ -49,7 +49,9 @@ function candidates(task, slots, grid, earliest, deadline) {
     const cost = evaluation.costAt(start);
     if (cost !== null) candidates.push({ start, cost });
   }
-  candidates.sort((a, b) => a.cost - b.cost || a.start - b.start);
+  // Integral subtraction can introduce floating-point noise in equal-price slots.
+  const comparable = (cost) => Math.round(cost / EPS);
+  candidates.sort((a, b) => comparable(a.cost) - comparable(b.cost) || a.start - b.start);
   return { candidates, evaluation };
 }
 
